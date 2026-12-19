@@ -1,0 +1,4 @@
+# Poly Haven textures and the HDRI from an earlier build; the current game
+# generates its textures with shaders and loads none of these.
+assets/
+rgbe-loader.js

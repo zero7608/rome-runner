@@ -1,0 +1,1020 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Roma — Streets of the Empire</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;overflow:hidden;background:#1a120b;
+  font-family:Georgia,'Times New Roman',serif;
+  touch-action:none;-webkit-touch-callout:none;user-select:none;-webkit-user-select:none}
+canvas{display:block}
+#hud{position:fixed;top:0;left:0;width:100%;pointer-events:none;z-index:10;
+  padding:max(12px,env(safe-area-inset-top)) 16px 0}
+#score{color:#f7ecd4;font-size:clamp(20px,5vw,30px);text-shadow:0 2px 6px rgba(0,0,0,.9);letter-spacing:1px}
+#distance{color:#d9c9a8;font-size:clamp(13px,3.5vw,17px);text-shadow:0 1px 4px rgba(0,0,0,.9)}
+#best{color:#b8a888;font-size:clamp(11px,3vw,14px);text-shadow:0 1px 4px rgba(0,0,0,.9)}
+#zone{position:fixed;top:38%;left:50%;transform:translate(-50%,-50%);
+  color:#f7ecd4;font-size:clamp(24px,7vw,44px);font-style:italic;letter-spacing:3px;
+  text-shadow:0 3px 10px rgba(0,0,0,.95);opacity:0;transition:opacity .8s;pointer-events:none;z-index:11;text-align:center;white-space:nowrap}
+#overlay{position:fixed;inset:0;z-index:20;display:flex;flex-direction:column;
+  align-items:center;justify-content:center;background:radial-gradient(ellipse at center,rgba(20,12,4,.55),rgba(10,6,2,.92));
+  color:#f7ecd4;text-align:center;padding:24px}
+#overlay h1{font-size:clamp(34px,10vw,64px);letter-spacing:8px;font-weight:normal;
+  text-shadow:0 4px 14px rgba(0,0,0,.9);margin-bottom:6px}
+#overlay h2{font-size:clamp(14px,4vw,20px);letter-spacing:4px;color:#d9c9a8;font-weight:normal;
+  font-style:italic;margin-bottom:34px}
+#overlay .hint{font-size:clamp(13px,3.6vw,16px);line-height:2;color:#e8dcc0;text-shadow:0 1px 4px #000}
+#overlay .tap{margin-top:30px;font-size:clamp(16px,4.5vw,22px);letter-spacing:2px;
+  animation:pulse 1.6s ease-in-out infinite}
+#overlay .stats{font-size:clamp(15px,4vw,19px);line-height:1.9;margin-top:8px}
+@keyframes pulse{0%,100%{opacity:.55}50%{opacity:1}}
+.hidden{display:none!important}
+#perf{position:fixed;left:10px;bottom:max(10px,env(safe-area-inset-bottom));z-index:10;
+  color:#9f9;font:12px/1.5 monospace;text-shadow:0 1px 3px #000;opacity:.9;
+  pointer-events:none;white-space:pre}
+</style>
+</head>
+<body>
+<div id="hud">
+  <div id="score">0</div>
+  <div id="distance">0 m</div>
+  <div id="best"></div>
+</div>
+<div id="zone"></div>
+<div id="perf"></div>
+<div id="overlay">
+  <h1>ROMA</h1>
+  <h2>STREETS OF THE EMPIRE</h2>
+  <div class="hint">
+    Swipe ← → to change lane<br>
+    Swipe ↑ or tap to jump<br>
+    Swipe ↓ to slide<br>
+    Run from the Colosseum, past the Circus Maximus,<br>
+    through the Capuchin Crypts, to the Forum.
+  </div>
+  <div class="tap" id="startBtn">TAP TO RUN</div>
+</div>
+<script src="three.min.js"></script>
+<script>
+(function(){
+'use strict';
+
+// ============================== CONSTANTS ==============================
+var LANE_W = 2.4;
+var LANES = [-LANE_W, 0, LANE_W];
+var ROAD_W = LANE_W * 3 + 1.6;
+var SEG_LEN = 26;            // length of one world segment
+var SEGS_AHEAD = 9;          // segments kept ahead of player
+var ZONE_LEN = 170;          // metres per zone before switching
+var GRAV = -38;
+var JUMP_V = 14.5;
+var SLIDE_TIME = 0.65;
+var SPEED0 = 11, SPEED_MAX = 30, ACCEL = 0.055;   // speed m/s
+var PLAYER_Z = 0;
+
+// ============================== STATE ==============================
+var scene, camera, renderer, clock;
+var player, playerGroup, leftArm, rightArm, leftLeg, rightLeg;
+var lane = 1, targetLane = 1;
+var velY = 0, grounded = true, sliding = false, slideT = 0;
+var speed = SPEED0, dist = 0, score = 0;
+var state = 'menu';           // menu | playing | over
+var zoneIdx = -1;
+var segments = [];            // {group, z, obstacles:[], lights:[]}
+var skyLight, sunLight, hemi;
+var skyDome = null, skyUniforms = null;
+var SKY_ZENITH = new THREE.Color(0x2a4a7a);
+var best = 0;
+try { best = parseInt(localStorage.getItem('roma_best') || '0', 10) || 0; } catch(e){}
+
+var scoreEl = document.getElementById('score');
+var distEl = document.getElementById('distance');
+var bestEl = document.getElementById('best');
+var zoneEl = document.getElementById('zone');
+var overlayEl = document.getElementById('overlay');
+if (best > 0) bestEl.textContent = 'Best: ' + best + ' m';
+
+// ============================== ZONES ==============================
+var ZONES = [
+  { name: 'The Colosseum',      sky: 0xf2c98a, fog: 0xe8bd80, ground: 'cobble', sun: 0xffd9a0, amb: 0.55 },
+  { name: 'Via Sacra',          sky: 0xf6d7a0, fog: 0xecc890, ground: 'cobble', sun: 0xffe2b0, amb: 0.6  },
+  { name: 'Circus Maximus',     sky: 0xf0b97a, fog: 0xe0ab72, ground: 'dirt',   sun: 0xffcf90, amb: 0.55 },
+  { name: 'Capuchin Crypts',    sky: 0x0d0a08, fog: 0x0d0a08, ground: 'stone',  sun: 0x8899bb, amb: 0.22, underground: true },
+  { name: 'Roman Forum',        sky: 0xf8dca8, fog: 0xf0d098, ground: 'marble', sun: 0xffe8c0, amb: 0.65 },
+  { name: 'Piazza del Popolo',  sky: 0xfadfa8, fog: 0xf2d49c, ground: 'cobble', sun: 0xffe0a8, amb: 0.6  }
+];
+function zoneAt(d){ return Math.floor(d / ZONE_LEN) % ZONES.length; }
+
+// ============================== TEXTURES (GLSL-baked, no image files) ==============================
+var TEX = {};
+var MAX_ANISO = 1;
+var TEX_RES = 512;
+
+// Cobblestone: irregular rounded basalt/silex stones with mortar gaps.
+// Tileable: 8x8 stones per tile, jitter via hash22, all frequencies integer multiples.
+var COBBLE_BODY = [
+  'vec3 pattern(vec2 uv){',
+  '  vec2 p = uv * 8.0;',
+  '  vec2 ip = floor(p), fp = fract(p);',
+  '  vec2 h1 = hash22(ip);',
+  '  vec2 h2 = hash22(ip + 31.7);',
+  '  vec2 jitter = (h1 - 0.5) * 0.22;',
+  '  float d = length(fp - 0.5 - jitter);',
+  '  float stone = smoothstep(0.46, 0.34, d);',
+  '  float grain = fbm(uv * 24.0);',
+  '  float fine = vnoise(uv * 90.0);',
+  '  float tone = 0.72 + 0.5 * h2.x;',
+  '  vec3 basalt = vec3(0.46, 0.42, 0.38);',
+  '  vec3 lime = vec3(0.62, 0.56, 0.46);',
+  '  vec3 col = mix(basalt, lime, h2.y * 0.7 + grain * 0.3);',
+  '  col *= tone * (0.85 + 0.3 * grain);',
+  '  col *= 0.92 + 0.16 * fine;',
+  '  vec3 mortar = vec3(0.30, 0.27, 0.23) * (0.8 + 0.4 * grain);',
+  '  return mix(mortar, col, stone);',
+  '}',
+  'float relief(vec2 uv){',
+  '  vec2 p = uv * 8.0;',
+  '  vec2 ip = floor(p), fp = fract(p);',
+  '  vec2 jitter = (hash22(ip) - 0.5) * 0.22;',
+  '  float d = length(fp - 0.5 - jitter);',
+  '  float stone = smoothstep(0.46, 0.30, d);',
+  '  float dome = 1.0 - smoothstep(0.0, 0.42, d);',
+  '  return stone * (0.55 + 0.45 * dome) * (0.9 + 0.2 * fbm(uv * 30.0));',
+  '}'
+].join('\n');
+
+function buildTextures(){
+  TEX_RES = Math.min(512, renderer.capabilities.maxTextureSize);
+  // Step 1: cobblestone baked to render target; others get placeholder until step 2
+  TEX.cobble    = bakeTexture(COBBLE_BODY, TEX_RES, 3, 12);
+  TEX.cobbleBig = bakeTexture(COBBLE_BODY, TEX_RES, 9, 24);
+  // placeholders (same body, different repeat) — replaced in step 2
+  TEX.stone      = bakeTexture(COBBLE_BODY, TEX_RES, 2, 8);
+  TEX.travertine = bakeTexture(COBBLE_BODY, TEX_RES, 2, 2);
+  TEX.marble     = bakeTexture(COBBLE_BODY, TEX_RES, 3, 12);
+  TEX.dirt       = bakeTexture(COBBLE_BODY, TEX_RES, 3, 12);
+  TEX.bones      = bakeTexture(COBBLE_BODY, TEX_RES, 2, 1);
+}
+
+// ============================== GLSL TEXTURE BAKERY ==============================
+// No image files: patterns are evaluated in a fragment shader once at startup,
+// baked into WebGLRenderTargets, then used as ordinary textures. One-time GPU
+// cost, zero bytes downloaded, no HDRI load stall on mobile.
+var GLSL_NOISE = [
+  'float hash21(vec2 p){',
+  '  p = fract(p * vec2(123.34, 456.21));',
+  '  p += dot(p, p + 45.32);',
+  '  return fract(p.x * p.y);',
+  '}',
+  'vec2 hash22(vec2 p){',
+  '  float n = hash21(p);',
+  '  return vec2(n, hash21(p + n + 19.19));',
+  '}',
+  'float vnoise(vec2 p){',
+  '  vec2 ip = floor(p), fp = fract(p);',
+  '  fp = fp * fp * (3.0 - 2.0 * fp);',
+  '  float a = hash21(ip);',
+  '  float b = hash21(ip + vec2(1.0, 0.0));',
+  '  float c = hash21(ip + vec2(0.0, 1.0));',
+  '  float d = hash21(ip + vec2(1.0, 1.0));',
+  '  return mix(mix(a, b, fp.x), mix(c, d, fp.x), fp.y);',
+  '}',
+  'float fbm(vec2 p){',
+  '  float v = 0.0, a = 0.5;',
+  '  for (int i = 0; i < 4; i++){',
+  '    v += a * vnoise(p);',
+  '    p = p * 2.03 + vec2(17.3, 9.1);',
+  '    a *= 0.5;',
+  '  }',
+  '  return v;',
+  '}'
+].join('\n');
+
+// Bake `body` (must define: vec3 pattern(vec2 uv) -> sRGB albedo; float relief(vec2 uv) -> 0..1)
+// into two render targets: albedo (sRGB) + height (linear, used as bumpMap).
+// Returns { albedo, height } THREE textures with wrap/repeat configured.
+var bakeQuadGeo = null, bakeQuadCam = null;
+function bakeTexture(body, res, rx, ry){
+  res = res || TEX_RES;
+  if (!bakeQuadGeo){
+    bakeQuadGeo = new THREE.BufferGeometry();
+    // fullscreen triangle — no index buffer needed
+    bakeQuadGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1,-1,0, 3,-1,0, -1,3,0]), 3));
+    bakeQuadGeo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array([0,0, 2,0, 0,2]), 2));
+    bakeQuadCam = new THREE.Camera();
+  }
+  var head = 'varying vec2 vUv;\nuniform vec2 vTile;\n' + GLSL_NOISE + '\n' + body + '\n';
+  var quad = new THREE.Mesh(bakeQuadGeo, null);
+  var prev = renderer.getRenderTarget();
+  function bakeTo(mode, srgb){
+    var mat = new THREE.ShaderMaterial({
+      defines: { BAKE_MODE: mode },
+      uniforms: { vTile: { value: new THREE.Vector2(1, 1) } },
+      vertexShader: 'varying vec2 vUv;\nvoid main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+      fragmentShader: head + (mode === 0
+        ? 'void main(){ vec3 c = pattern(vUv); gl_FragColor = vec4(c, 1.0); }'
+        : 'void main(){ float h = relief(vUv); gl_FragColor = vec4(h, h, h, 1.0); }'),
+      depthTest: false, depthWrite: false
+    });
+    var rt = new THREE.WebGLRenderTarget(res, res, {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      format: THREE.RGBAFormat,
+      type: THREE.UnsignedByteType,
+      generateMipmaps: false
+    });
+    quad.material = mat;
+    renderer.setRenderTarget(rt);
+    renderer.render(quad, bakeQuadCam);
+    renderer.setRenderTarget(prev);
+    mat.dispose();
+    var t = rt.texture;
+    if (srgb) t.encoding = THREE.sRGBEncoding;   // decode hint only — RT storage stays RGBA8
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.repeat.set(rx || 1, ry || 1);
+    t.anisotropy = MAX_ANISO;
+    return t;
+  }
+  return { albedo: bakeTo(0, true), height: bakeTo(1, false) };
+}
+
+// ============================== MATERIALS ==============================
+var MAT = {};
+function buildMaterials(){
+  // baked textures carry {albedo, height}; build StandardMaterial from pair
+  function std(key, opts){
+    var pair = TEX[key];
+    var m = new THREE.MeshStandardMaterial(Object.assign({ roughness: 0.9, metalness: 0.02 }, opts || {}));
+    if (pair){
+      m.map = pair.albedo;
+      m.bumpMap = pair.height;
+      m.bumpScale = 0.025;
+    }
+    return m;
+  }
+  // long-surface variants: BoxGeometry maps whole texture per face, so 26m walls
+  // need their own repeat or pattern stretches ~10x vs small props.
+  function big(key, rx, ry, opts){
+    var pair = TEX[key];
+    if (!pair) return new THREE.MeshStandardMaterial(Object.assign({ roughness: 0.9 }, opts || {}));
+    function clone(t){ var c = t.clone(); c.needsUpdate = true; c.repeat.set(rx, ry); c.anisotropy = MAX_ANISO; return c; }
+    var m = new THREE.MeshStandardMaterial(Object.assign({ roughness: 0.9, metalness: 0.02 }, opts || {}));
+    m.map = clone(pair.albedo);
+    m.bumpMap = clone(pair.height);
+    m.bumpScale = 0.025;
+    return m;
+  }
+  MAT.cobble         = std('cobble',    { roughness: 0.92, metalness: 0.02 });
+  MAT.dirt           = std('dirt',      { roughness: 1,    metalness: 0 });
+  MAT.stone          = std('stone',     { roughness: 0.95, metalness: 0 });
+  MAT.marble         = std('marble',    { roughness: 0.55, metalness: 0.05 });
+  MAT.travertine     = std('travertine',{ roughness: 0.85, metalness: 0.02 });
+  MAT.bones          = std('bones',     { roughness: 0.9,  metalness: 0 });
+  MAT.dark           = new THREE.MeshStandardMaterial({ color: 0x2a2622, roughness: 0.95 });
+  MAT.travertineBig  = big('travertine', 10, 3);
+  MAT.stoneBig       = big('stone',      8, 3);
+  MAT.bonesBig       = big('bones',      8, 3);
+  MAT.cobbleBig      = big('cobble',     9, 24);
+  MAT.bronze         = new THREE.MeshStandardMaterial({ color: 0x8a6a3a, roughness: 0.35, metalness: 0.8 });
+  MAT.terracotta     = new THREE.MeshStandardMaterial({ color: 0xb0603a, roughness: 0.75 });
+  MAT.wood           = new THREE.MeshStandardMaterial({ color: 0x6a4a2a, roughness: 0.9 });
+  MAT.stripe         = new THREE.MeshStandardMaterial({ color: 0xa03028, roughness: 0.8 });
+}
+function groundMat(zone){
+  if (zone.ground === 'dirt') return MAT.dirt;
+  if (zone.ground === 'stone') return MAT.stone;
+  if (zone.ground === 'marble') return MAT.marble;
+  return MAT.cobble;
+}
+
+// ============================== GEOMETRY HELPERS ==============================
+function archWall(width, height, depth, arches, mat){
+  // wall with semicircular arch openings, extruded along z
+  var shape = new THREE.Shape();
+  shape.moveTo(-width/2, 0); shape.lineTo(width/2, 0);
+  shape.lineTo(width/2, height); shape.lineTo(-width/2, height); shape.closePath();
+  var aw = width / (arches * 1.7);           // arch width
+  var ah = height * 0.62;                     // arch height (to top of semicircle)
+  for (var i = 0; i < arches; i++){
+    var cx = -width/2 + width/(arches) * (i + 0.5);
+    var hole = new THREE.Path();
+    hole.moveTo(cx - aw/2, 0);
+    hole.lineTo(cx - aw/2, ah - aw/2);
+    hole.absarc(cx, ah - aw/2, aw/2, Math.PI, 0, true);
+    hole.lineTo(cx + aw/2, 0);
+    hole.closePath();
+    shape.holes.push(hole);
+  }
+  var geo = new THREE.ExtrudeGeometry(shape, { depth: depth, bevelEnabled: false, curveSegments: 18 });
+  var m = new THREE.Mesh(geo, mat);
+  m.castShadow = true; m.receiveShadow = true;
+  return m;
+}
+function column(h, r, mat){
+  var g = new THREE.Group();
+  var shaft = new THREE.Mesh(new THREE.CylinderGeometry(r*0.85, r, h, 18), mat);
+  shaft.position.y = h/2; shaft.castShadow = true;
+  var cap = new THREE.Mesh(new THREE.BoxGeometry(r*2.4, r*0.7, r*2.4), mat);
+  cap.position.y = h + r*0.35; cap.castShadow = true;
+  var base = new THREE.Mesh(new THREE.BoxGeometry(r*2.3, r*0.5, r*2.3), mat);
+  base.position.y = r*0.25;
+  g.add(shaft, cap, base);
+  return g;
+}
+function obelisk(h, mat){
+  var g = new THREE.Group();
+  var shaft = new THREE.Mesh(new THREE.CylinderGeometry(h*0.045, h*0.07, h, 4), mat);
+  shaft.position.y = h/2; shaft.rotation.y = Math.PI/4; shaft.castShadow = true;
+  var tip = new THREE.Mesh(new THREE.ConeGeometry(h*0.045, h*0.09, 4), MAT.bronze);
+  tip.position.y = h + h*0.045; tip.rotation.y = Math.PI/4;
+  var base = new THREE.Mesh(new THREE.BoxGeometry(h*0.2, h*0.08, h*0.2), MAT.travertine);
+  base.position.y = h*0.04;
+  g.add(shaft, tip, base);
+  return g;
+}
+function dome(r, mat){
+  var g = new THREE.Group();
+  var drum = new THREE.Mesh(new THREE.CylinderGeometry(r, r, r*0.5, 28), mat);
+  drum.position.y = r*0.25; drum.castShadow = true;
+  var domeM = new THREE.Mesh(new THREE.SphereGeometry(r, 28, 18, 0, 6.283, 0, Math.PI/2), MAT.terracotta);
+  domeM.position.y = r*0.5; domeM.castShadow = true;
+  var lantern = new THREE.Mesh(new THREE.CylinderGeometry(r*0.12, r*0.14, r*0.3, 14), mat);
+  lantern.position.y = r*1.5 + r*0.15;
+  var cross = new THREE.Mesh(new THREE.BoxGeometry(r*0.03, r*0.25, r*0.03), MAT.bronze);
+  cross.position.y = r*1.65 + r*0.28;
+  g.add(drum, domeM, lantern, cross);
+  return g;
+}
+function temple(w, h, d, mat){
+  var g = new THREE.Group();
+  var base = new THREE.Mesh(new THREE.BoxGeometry(w + 1.4, 0.8, d + 1.4), mat);
+  base.position.y = 0.4; base.receiveShadow = true;
+  g.add(base);
+  var n = Math.max(4, Math.round(w / 2.2));
+  for (var i = 0; i < n; i++){
+    var c = column(h, 0.42, mat);
+    c.position.set(-w/2 + w/(n-1)*i, 0.8, d/2 - 0.5);
+    g.add(c);
+    var c2 = column(h, 0.42, mat);
+    c2.position.set(-w/2 + w/(n-1)*i, 0.8, -d/2 + 0.5);
+    g.add(c2);
+  }
+  var ent = new THREE.Mesh(new THREE.BoxGeometry(w + 0.8, 0.9, d + 0.6), mat);
+  ent.position.y = 0.8 + h + 0.45; ent.castShadow = true;
+  g.add(ent);
+  // pediment (triangular prism)
+  var tri = new THREE.Shape();
+  tri.moveTo(-w/2 - 0.4, 0); tri.lineTo(w/2 + 0.4, 0); tri.lineTo(0, h*0.42); tri.closePath();
+  var ped = new THREE.Mesh(new THREE.ExtrudeGeometry(tri, { depth: d*0.7, bevelEnabled: false }), mat);
+  ped.position.set(0, 0.8 + h + 0.9, -d*0.35);
+  ped.castShadow = true;
+  g.add(ped);
+  return g;
+}
+function statue(mat){
+  var g = new THREE.Group();
+  // Pedestal: beveled box via lathe profile for smoother edges
+  var pedPts = [new THREE.Vector2(0.52, 0), new THREE.Vector2(0.5, 0.08), new THREE.Vector2(0.46, 0.12),
+                new THREE.Vector2(0.46, 1.0), new THREE.Vector2(0.5, 1.08), new THREE.Vector2(0.52, 1.16)];
+  var pedestal = new THREE.Mesh(new THREE.LatheGeometry(pedPts, 16), MAT.travertine);
+  pedestal.position.y = 0; pedestal.castShadow = true;
+  // Body: draped figure via lathe (wider at base, narrow at shoulders)
+  var bodyPts = [];
+  for (var t = 0; t <= 12; t++){
+    var f = t / 12;
+    var r = 0.34 - 0.12 * f + 0.06 * Math.sin(f * Math.PI);
+    bodyPts.push(new THREE.Vector2(r, f * 1.5));
+  }
+  var body = new THREE.Mesh(new THREE.LatheGeometry(bodyPts, 20), mat);
+  body.position.y = 1.2; body.castShadow = true;
+  // Head
+  var head = new THREE.Mesh(new THREE.SphereGeometry(0.22, 20, 16), mat);
+  head.position.y = 2.9; head.castShadow = true;
+  // Arms: raised
+  var armR = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.06, 1.0, 12), mat);
+  armR.position.set(0.3, 2.5, 0); armR.rotation.z = -0.7; armR.castShadow = true;
+  var armL = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.06, 0.8, 12), mat);
+  armL.position.set(-0.28, 2.2, 0); armL.rotation.z = 0.5;
+  // Tablet in left hand
+  var tablet = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.4, 0.06), mat);
+  tablet.position.set(-0.42, 1.85, 0); tablet.rotation.z = 0.3;
+  g.add(pedestal, body, head, armR, armL, tablet);
+  return g;
+}
+function cartObstacle(mat){
+  var g = new THREE.Group();
+  // Cart body: lathe for rounded top edge
+  var bodyPts = [new THREE.Vector2(0.85, 0), new THREE.Vector2(0.88, 0.15), new THREE.Vector2(0.85, 0.75),
+                 new THREE.Vector2(0.78, 0.9), new THREE.Vector2(0.0, 0.92)];
+  var body = new THREE.Mesh(new THREE.LatheGeometry(bodyPts, 18), mat);
+  body.position.y = 0.3; body.castShadow = true;
+  body.scale.z = 0.65;  // flatten to rectangular-ish cart shape
+  // Wheels: higher seg + spokes
+  function makeWheel(x, z){
+    var wg = new THREE.Group();
+    var rim = new THREE.Mesh(new THREE.TorusGeometry(0.42, 0.05, 10, 28), MAT.wood);
+    rim.rotation.y = Math.PI/2;
+    var hub = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 0.14, 12), MAT.wood);
+    hub.rotation.z = Math.PI/2;
+    wg.add(rim, hub);
+    for (var i = 0; i < 6; i++){
+      var spoke = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.38, 6), MAT.wood);
+      spoke.rotation.z = Math.PI/2;
+      spoke.rotation.x = i * Math.PI/3;
+      wg.add(spoke);
+    }
+    wg.position.set(x, 0.42, z);
+    return wg;
+  }
+  g.add(body, makeWheel(-0.85, 0.5), makeWheel(-0.85, -0.5), makeWheel(0.85, 0.5), makeWheel(0.85, -0.5));
+  // Shaft/pole
+  var shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 1.2, 8), MAT.wood);
+  shaft.rotation.x = Math.PI/2; shaft.position.set(0, 0.5, 1.1);
+  g.add(shaft);
+  return g;
+}
+function awningObstacle(){
+  // overhead bar to slide under (market stall awning) — higher poly
+  var g = new THREE.Group();
+  // Bar: cylinder instead of box for roundness
+  var bar = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, ROAD_W*0.34, 14), MAT.wood);
+  bar.rotation.z = Math.PI/2;
+  bar.position.y = 1.55; bar.castShadow = true;
+  // Cloth: subdivided plane with slight drape via lathe-like curve
+  var clothGeo = new THREE.PlaneGeometry(ROAD_W*0.36, 1.4, 8, 6);
+  var pos = clothGeo.attributes.position;
+  for (var i = 0; i < pos.count; i++){
+    var x = pos.getX(i), y = pos.getY(i);
+    pos.setZ(i, Math.sin(x*3)*0.04 + Math.cos(y*2)*0.03);  // gentle drape
+  }
+  clothGeo.computeVertexNormals();
+  var cloth = new THREE.Mesh(clothGeo, MAT.stripe);
+  cloth.position.y = 1.75; cloth.rotation.x = -Math.PI/2 + 0.12;
+  // Poles: higher seg + finial
+  var pole1 = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.065, 1.7, 14), MAT.wood);
+  pole1.position.set(-ROAD_W*0.16, 0.85, 0.6);
+  var finial1 = new THREE.Mesh(new THREE.SphereGeometry(0.08, 10, 8), MAT.brass || MAT.wood);
+  finial1.position.set(-ROAD_W*0.16, 1.72, 0.6);
+  var pole2 = pole1.clone(); pole2.position.x = ROAD_W*0.16;
+  var finial2 = finial1.clone(); finial2.position.x = ROAD_W*0.16;
+  g.add(bar, cloth, pole1, pole2, finial1, finial2);
+  return g;
+}
+function barrierObstacle(mat){
+  var g = new THREE.Group();
+  // Stone barrier with rounded top (lathe cross-section extruded via lathe)
+  var bPts = [new THREE.Vector2(0.9, 0), new THREE.Vector2(0.92, 0.3), new THREE.Vector2(0.88, 0.7),
+              new THREE.Vector2(0.82, 0.85), new THREE.Vector2(0.0, 0.88)];
+  var b = new THREE.Mesh(new THREE.LatheGeometry(bPts, 16), mat);
+  b.position.y = 0; b.castShadow = true;
+  b.scale.z = 0.3;  // flatten to wall shape
+  // Cap stone on top
+  var cap = new THREE.Mesh(new THREE.BoxGeometry(1.85, 0.1, 0.55), mat);
+  cap.position.y = 0.9; cap.castShadow = true;
+  g.add(b, cap);
+  return g;
+}
+
+// ============================== SCENERY BUILDERS (per zone) ==============================
+function sceneryFor(zoneIdx, side, group){
+  // side: -1 left, +1 right. Place along x, group origin at road edge.
+  var z = ZONES[zoneIdx];
+  var x0 = side * (ROAD_W/2 + 2);
+  function put(obj, dx, dz){ obj.position.x = x0 + side*dx; obj.position.z = dz; group.add(obj); return obj; }
+
+  if (z.underground){
+    // crypt walls: bone stacks + niches + candle lights
+    var wall = new THREE.Mesh(new THREE.BoxGeometry(1.2, 9, SEG_LEN), MAT.bonesBig);
+    wall.position.set(x0 + side*1.5, 4.5, -SEG_LEN/2);
+    wall.receiveShadow = true;
+    group.add(wall);
+    var ceil = new THREE.Mesh(new THREE.BoxGeometry(ROAD_W + 8, 0.8, SEG_LEN), MAT.dark);
+    ceil.position.set(0, 9, -SEG_LEN/2);
+    group.add(ceil);
+    // torches
+    for (var i = 0; i < 3; i++){
+      var light = new THREE.PointLight(0xff9040, 1.1, 16, 2);
+      light.position.set(x0 - side*0.6, 3.4, -SEG_LEN*(0.2 + i*0.3));
+      group.add(light);
+      var flame = new THREE.Mesh(new THREE.SphereGeometry(0.12, 10, 8),
+        new THREE.MeshBasicMaterial({ color: 0xffa050 }));
+      flame.position.copy(light.position);
+      group.add(flame);
+      returnFlames.push(flame);
+    }
+  } else if (zoneIdx === 0){
+    // COLOSSEUM: tiered arcades on one side, Insulae blocks on other
+    if (side < 0){
+      for (var t = 0; t < 3; t++){
+        var arc = archWall(SEG_LEN*0.92, 6.5, 3, 7, MAT.travertine);
+        arc.position.set(x0 - 4 - t*0.4, t*6.5, -SEG_LEN*0.96);
+        arc.rotation.y = Math.PI/2;
+        arc.scale.set(1, 1, 1);
+        group.add(arc);
+      }
+    } else {
+      var ins = new THREE.Mesh(new THREE.BoxGeometry(6, 7 + Math.random()*3, SEG_LEN*0.7), MAT.travertineBig);
+      ins.position.set(x0 + 4, ins.geometry.parameters.height/2, -SEG_LEN*0.5);
+      ins.castShadow = true; ins.receiveShadow = true;
+      group.add(ins);
+      var awn = new THREE.Mesh(new THREE.BoxGeometry(2.4, 0.15, SEG_LEN*0.5), MAT.stripe);
+      awn.position.set(x0 + 1.8, 2.6, -SEG_LEN*0.5); awn.rotation.z = side*0.25;
+      group.add(awn);
+    }
+  } else if (zoneIdx === 1){
+    // VIA SACRA: temple fronts, arches, statues
+    if ((dist/SEG_LEN + (side>0?0:1)) % 2 < 1){
+      put(temple(10, 6, 7, MAT.travertine), 6, -SEG_LEN*0.5).rotation.y = -side*Math.PI/2;
+    } else {
+      put(archWall(SEG_LEN*0.8, 8, 2.5, 3, MAT.travertine), 5, -SEG_LEN*0.55).rotation.y = Math.PI/2;
+      put(statue(MAT.marble), 2.5, -SEG_LEN*0.25);
+    }
+  } else if (zoneIdx === 2){
+    // CIRCUS MAXIMUS: long barrier wall + obelisks + seating tiers
+    var wall2 = new THREE.Mesh(new THREE.BoxGeometry(1.4, 2.2, SEG_LEN), MAT.travertineBig);
+    wall2.position.set(x0 + side*0.7, 1.1, -SEG_LEN/2);
+    wall2.castShadow = true;
+    group.add(wall2);
+    if (side < 0){
+      var ob = obelisk(9, MAT.travertine);
+      ob.position.set(x0 - 3, 0, -SEG_LEN*0.5);
+      group.add(ob);
+      // seating tiers beyond
+      for (var s = 0; s < 4; s++){
+        var tier = new THREE.Mesh(new THREE.BoxGeometry(3, 1.6, SEG_LEN), MAT.travertineBig);
+        tier.position.set(x0 - 7 - s*3, 0.8 + s*1.6, -SEG_LEN/2);
+        group.add(tier);
+      }
+    } else {
+      var carceres = archWall(SEG_LEN*0.6, 5, 2, 4, MAT.travertine);
+      carceres.position.set(x0 + 3, 0, -SEG_LEN*0.6);
+      carceres.rotation.y = Math.PI/2;
+      group.add(carceres);
+    }
+  } else if (zoneIdx === 3){
+    // handled above (underground branch); extra: skull niches
+    for (var k = 0; k < 2; k++){
+      var niche = new THREE.Mesh(new THREE.BoxGeometry(0.5, 1.2, 1.2), MAT.dark);
+      niche.position.set(x0 - side*0.2, 2 + Math.random()*3, -SEG_LEN*Math.random());
+      group.add(niche);
+    }
+  } else if (zoneIdx === 4){
+    // FORUM: broken columns, triumphal arch, temples
+    var pick = Math.floor(Math.random()*3);
+    if (pick === 0){
+      put(temple(12, 7, 8, MAT.marble), 7, -SEG_LEN*0.5).rotation.y = -side*Math.PI/2;
+    } else if (pick === 1){
+      var tArch = archWall(7, 11, 4, 1, MAT.travertine);
+      tArch.position.set(x0 + side*2, 0, -SEG_LEN*0.5);
+      tArch.rotation.y = side < 0 ? Math.PI/2 : -Math.PI/2;
+      group.add(tArch);
+      var attic = new THREE.Mesh(new THREE.BoxGeometry(4.4, 2, 8), MAT.travertine);
+      attic.position.copy(tArch.position); attic.position.y = 11.5;
+      group.add(attic);
+    } else {
+      for (var cI = 0; cI < 4; cI++){
+        var hh = 3 + Math.random()*6;
+        put(column(hh, 0.55, MAT.marble), 3 + Math.random()*4, -SEG_LEN*Math.random());
+      }
+    }
+  } else {
+    // PIAZZA: church domes, fountain, statues
+    if (side < 0){
+      put(dome(4.5, MAT.travertine), 8, -SEG_LEN*0.5);
+    } else {
+      if (Math.random() < 0.5){
+        var fount = new THREE.Group();
+        var bowl = new THREE.Mesh(new THREE.CylinderGeometry(1.6, 1.2, 0.8, 20), MAT.travertine);
+        bowl.position.y = 0.8;
+        var spout = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.35, 1.6, 14), MAT.travertine);
+        spout.position.y = 1.8;
+        fount.add(bowl, spout);
+        put(fount, 3.5, -SEG_LEN*0.5);
+      } else {
+        put(statue(MAT.marble), 4, -SEG_LEN*0.3);
+        put(statue(MAT.marble), 4, -SEG_LEN*0.7);
+      }
+    }
+  }
+}
+var returnFlames = [];
+
+// ============================== SEGMENTS ==============================
+function buildSegment(zPos){
+  var g = new THREE.Group();
+  var zi = zoneAt(Math.max(0, -zPos + dist));   // zone by absolute distance ahead
+  var z = ZONES[zi];
+  var groundMat2 = groundMat(z);
+
+  var road = new THREE.Mesh(new THREE.PlaneGeometry(ROAD_W, SEG_LEN), groundMat2);
+  road.rotation.x = -Math.PI/2;
+  road.position.set(0, 0, -SEG_LEN/2);
+  road.receiveShadow = true;
+  g.add(road);
+
+  // sidewalks / curbs
+  if (!z.underground){
+    [-1, 1].forEach(function(s){
+      var sw = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.25, SEG_LEN), MAT.travertineBig);
+      sw.position.set(s*(ROAD_W/2 + 1.6), 0.12, -SEG_LEN/2);
+      sw.receiveShadow = true;
+      g.add(sw);
+    });
+  }
+
+  sceneryFor(zi, -1, g);
+  sceneryFor(zi, 1, g);
+
+  // obstacles (not in first 60m, keep spacing fair)
+  var obs = [];
+  var absD = dist + Math.max(0, -zPos);
+  if (absD > 60 && Math.random() < 0.85){
+    var nObs = 1 + (Math.random() < Math.min(0.5, dist/2000) ? 1 : 0);
+    var usedLanes = {};
+    for (var o = 0; o < nObs; o++){
+      var ln = Math.floor(Math.random()*3);
+      if (usedLanes[ln]) continue;
+      usedLanes[ln] = true;
+      var r = Math.random();
+      var mesh, type, halfW;
+      if (r < 0.4){ mesh = cartObstacle(MAT.wood); type = 'jump'; halfW = 0.95; }       // body 1.7 + wheels
+      else if (r < 0.75){ mesh = awningObstacle(); type = 'slide'; halfW = 1.55; }      // bar ~3.0 wide
+      else { mesh = barrierObstacle(z.underground ? MAT.dark : MAT.travertine); type = 'jump'; halfW = 0.95; }
+      mesh.position.set(LANES[ln], 0, -SEG_LEN*(0.3 + Math.random()*0.4));
+      g.add(mesh);
+      obs.push({ mesh: mesh, type: type, lane: ln, halfW: halfW, hit: false });
+    }
+  }
+
+  g.position.z = zPos;
+  scene.add(g);
+  segments.push({ group: g, z: zPos, obstacles: obs, zi: zi });
+}
+// ============================== PLAYER ==============================
+function buildPlayer(){
+  playerGroup = new THREE.Group();
+  var skin = new THREE.MeshStandardMaterial({ color: 0xc89878, roughness: 0.65, metalness: 0.02 });
+  var tunic = new THREE.MeshStandardMaterial({ color: 0xb03028, roughness: 0.75 });
+  var tunicDark = new THREE.MeshStandardMaterial({ color: 0x8a2218, roughness: 0.8 });
+  var sandal = new THREE.MeshStandardMaterial({ color: 0x5a4028, roughness: 0.9 });
+  var gold = new THREE.MeshStandardMaterial({ color: 0xd4a843, roughness: 0.35, metalness: 0.7 });
+  var hair = new THREE.MeshStandardMaterial({ color: 0x2a1a0a, roughness: 0.9 });
+
+  // Torso: capsule (r128 has CapsuleGeometry? no — use LatheGeometry for tapered torso)
+  var torsoPts = [];
+  for (var t = 0; t <= 10; t++){
+    var f = t / 10;
+    var r = 0.22 + 0.1 * Math.sin(f * Math.PI) - 0.04 * f;  // taper at waist/shoulders
+    torsoPts.push(new THREE.Vector2(r, f * 0.8));
+  }
+  var torso = new THREE.Mesh(new THREE.LatheGeometry(torsoPts, 20), tunic);
+  torso.position.y = 0.78; torso.castShadow = true;
+  // tunic skirt flare
+  var skirtPts = [new THREE.Vector2(0.24, 0), new THREE.Vector2(0.32, -0.35), new THREE.Vector2(0.28, -0.42)];
+  var skirt = new THREE.Mesh(new THREE.LatheGeometry(skirtPts, 18), tunicDark);
+  skirt.position.y = 0.78; skirt.castShadow = true;
+
+  // Belt
+  var belt = new THREE.Mesh(new THREE.TorusGeometry(0.24, 0.03, 8, 20), gold);
+  belt.position.y = 0.82; belt.rotation.x = Math.PI/2;
+
+  // Head: higher-res sphere
+  var head = new THREE.Mesh(new THREE.SphereGeometry(0.19, 24, 18), skin);
+  head.position.y = 1.72; head.castShadow = true;
+  // Hair cap
+  var hairCap = new THREE.Mesh(new THREE.SphereGeometry(0.195, 20, 12, 0, Math.PI*2, 0, Math.PI*0.55), hair);
+  hairCap.position.y = 1.74;
+  // Laurel wreath
+  var laurel = new THREE.Mesh(new THREE.TorusGeometry(0.2, 0.035, 10, 24),
+    new THREE.MeshStandardMaterial({ color: 0x3a6a2a, roughness: 0.8 }));
+  laurel.position.y = 1.82; laurel.rotation.x = Math.PI/2;
+
+  // Arms: capsule-like (cylinder + sphere joints), higher segments
+  leftArm = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.055, 0.58, 12), skin);
+  leftArm.position.set(-0.34, 1.18, 0); leftArm.castShadow = true;
+  var lShoulder = new THREE.Mesh(new THREE.SphereGeometry(0.07, 12, 8), tunic);
+  lShoulder.position.set(-0.34, 1.45, 0);
+  var lHand = new THREE.Mesh(new THREE.SphereGeometry(0.055, 10, 8), skin);
+  lHand.position.set(-0.34, 0.88, 0);
+  rightArm = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.055, 0.58, 12), skin);
+  rightArm.position.set(0.34, 1.18, 0); rightArm.castShadow = true;
+  var rShoulder = new THREE.Mesh(new THREE.SphereGeometry(0.07, 12, 8), tunic);
+  rShoulder.position.set(0.34, 1.45, 0);
+  var rHand = new THREE.Mesh(new THREE.SphereGeometry(0.055, 10, 8), skin);
+  rHand.position.set(0.34, 0.88, 0);
+
+  // Legs: higher-seg cylinders + feet
+  leftLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.065, 0.72, 12), sandal);
+  leftLeg.position.set(-0.14, 0.38, 0); leftLeg.castShadow = true;
+  var lFoot = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.06, 0.22), sandal);
+  lFoot.position.set(-0.14, 0.03, 0.04);
+  rightLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.065, 0.72, 12), sandal);
+  rightLeg.position.set(0.14, 0.38, 0); rightLeg.castShadow = true;
+  var rFoot = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.06, 0.22), sandal);
+  rFoot.position.set(0.14, 0.03, 0.04);
+
+  playerGroup.add(torso, skirt, belt, head, hairCap, laurel,
+    leftArm, rightArm, lShoulder, rShoulder, lHand, rHand,
+    leftLeg, rightLeg, lFoot, rFoot);
+  playerGroup.position.set(0, 0, PLAYER_Z);
+  scene.add(playerGroup);
+  player = playerGroup;
+}
+
+// ============================== SCENE SETUP ==============================
+function init(){
+  scene = new THREE.Scene();
+  camera = new THREE.PerspectiveCamera(70, window.innerWidth/window.innerHeight, 0.1, 260);
+  camera.position.set(0, 4.6, 8.5);
+  camera.lookAt(0, 1.8, -6);
+
+  // antialias was gated on DPR < 2 — on a Pixel 7 (DPR 2.6) that DISABLED MSAA, which is the
+  // single biggest cause of the blocky/jaggies look. Always on now; supersample budget kept at 2x.
+  renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  MAX_ANISO = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.outputEncoding = THREE.sRGBEncoding;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.05;
+  document.body.insertBefore(renderer.domElement, document.getElementById('hud'));
+
+  hemi = new THREE.HemisphereLight(0xfff2d8, 0x6a5a40, 0.5);
+  scene.add(hemi);
+  sunLight = new THREE.DirectionalLight(0xffd9a0, 1.15);
+  sunLight.position.set(-14, 22, -8);
+  sunLight.castShadow = true;
+  sunLight.shadow.mapSize.set(2048, 2048);
+  sunLight.shadow.camera.left = -24; sunLight.shadow.camera.right = 24;
+  sunLight.shadow.camera.top = 30; sunLight.shadow.camera.bottom = -10;
+  sunLight.shadow.camera.far = 80;
+  scene.add(sunLight);
+  scene.add(sunLight.target);
+  sunLight.target.position.set(0, 0, -10);
+
+  buildTextures();
+  buildMaterials();
+  buildPlayer();
+
+
+  clock = new THREE.Clock();
+  for (var i = 0; i < SEGS_AHEAD; i++) buildSegment(-i * SEG_LEN);
+  applyZone(0);
+
+  window.addEventListener('resize', onResize);
+  setupInput();
+  animate();
+}
+function onResize(){
+  camera.aspect = window.innerWidth/window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+}
+function applyZone(zi){
+  var z = ZONES[zi];
+  scene.background = new THREE.Color(z.sky);
+  scene.fog = new THREE.Fog(z.fog, z.underground ? 8 : 40, z.underground ? 42 : 130);
+  sunLight.color.setHex(z.sun);
+  sunLight.intensity = z.underground ? 0.15 : 1.15;
+  hemi.intensity = z.amb;
+  renderer.toneMappingExposure = z.underground ? 0.85 : 1.05;
+}
+
+// ============================== INPUT ==============================
+function setupInput(){
+  var sx = 0, sy = 0, st = 0;
+  document.addEventListener('touchstart', function(e){
+    sx = e.touches[0].clientX; sy = e.touches[0].clientY; st = Date.now();
+  }, { passive: true });
+  document.addEventListener('touchend', function(e){
+    if (state !== 'playing') return;
+    var dx = e.changedTouches[0].clientX - sx;
+    var dy = e.changedTouches[0].clientY - sy;
+    var dt = Date.now() - st;
+    if (Math.abs(dx) > Math.abs(dy)){
+      if (Math.abs(dx) > 30){
+        if (dx > 0 && targetLane < 2) targetLane++;
+        else if (dx < 0 && targetLane > 0) targetLane--;
+      }
+    } else {
+      if (dy < -30 || (dt < 250 && Math.abs(dx) < 12 && Math.abs(dy) < 12)) doJump();
+      else if (dy > 30) doSlide();
+    }
+  }, { passive: true });
+  document.addEventListener('keydown', function(e){
+    if (state !== 'playing') return;
+    if (e.key === 'ArrowLeft' && targetLane > 0) targetLane--;
+    else if (e.key === 'ArrowRight' && targetLane < 2) targetLane++;
+    else if (e.key === 'ArrowUp' || e.key === ' ') doJump();
+    else if (e.key === 'ArrowDown') doSlide();
+  });
+  overlayEl.addEventListener('click', function(){
+    if (state === 'menu' || state === 'over') startGame();
+  });
+  overlayEl.addEventListener('touchend', function(e){
+    e.preventDefault();
+    if (state === 'menu' || state === 'over') startGame();
+  });
+}
+function doJump(){
+  if (grounded && !sliding){
+    velY = JUMP_V; grounded = false;
+    beep(300, 0.12, 'square', 0.05, 600);
+  }
+}
+function doSlide(){
+  if (!sliding && grounded){
+    sliding = true; slideT = SLIDE_TIME;
+    beep(180, 0.15, 'sawtooth', 0.04, 90);
+  }
+}
+
+// ---- minimal audio ----
+var AC = null;
+function beep(freq, dur, type, vol, slideTo){
+  try {
+    if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)();
+    if (AC.state === 'suspended') AC.resume();
+    var o = AC.createOscillator(), g = AC.createGain();
+    o.type = type || 'square'; o.frequency.value = freq;
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, AC.currentTime + dur);
+    g.gain.value = vol || 0.05;
+    g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime + dur);
+    o.connect(g); g.connect(AC.destination);
+    o.start(); o.stop(AC.currentTime + dur);
+  } catch(e){}
+}
+
+// ============================== GAME FLOW ==============================
+function startGame(){
+  // clear world
+  for (var i = segments.length - 1; i >= 0; i--){
+    scene.remove(segments[i].group);
+    segments[i].group.traverse(function(o){ if (o.geometry) o.geometry.dispose(); });
+  }
+  segments = [];
+  returnFlames = [];
+  dist = 0; score = 0; speed = SPEED0;
+  lane = 1; targetLane = 1; velY = 0; grounded = true; sliding = false;
+  player.position.set(0, 0, PLAYER_Z);
+  player.scale.set(1, 1, 1);
+  for (var s = 0; s < SEGS_AHEAD; s++) buildSegment(-s * SEG_LEN);
+  zoneIdx = 0; applyZone(0);
+  state = 'playing';
+  overlayEl.classList.add('hidden');
+  showZone(ZONES[0].name);
+}
+function gameOver(){
+  state = 'over';
+  beep(120, 0.5, 'sawtooth', 0.08, 40);
+  if (Math.floor(dist) > best){
+    best = Math.floor(dist);
+    try { localStorage.setItem('roma_best', String(best)); } catch(e){}
+    bestEl.textContent = 'Best: ' + best + ' m';
+  }
+  overlayEl.innerHTML =
+    '<h1>TERMINATED</h1>' +
+    '<div class="stats">Distance: <b>' + Math.floor(dist) + ' m</b><br>Score: <b>' + Math.floor(score) + '</b><br>Best: <b>' + best + ' m</b></div>' +
+    '<div class="tap">TAP TO RUN AGAIN</div>';
+  overlayEl.classList.remove('hidden');
+}
+var zoneTimer = null;
+function showZone(name){
+  zoneEl.textContent = name;
+  zoneEl.style.opacity = '1';
+  if (zoneTimer) clearTimeout(zoneTimer);
+  zoneTimer = setTimeout(function(){ zoneEl.style.opacity = '0'; }, 2200);
+}
+
+// ============================== UPDATE ==============================
+function update(dt){
+  if (state !== 'playing') return;
+
+  speed = Math.min(SPEED_MAX, speed + ACCEL * dt * 60 * 0.016);
+  var move = speed * dt;
+  dist += move;
+  score += move * 1.5;
+
+  // zone transitions
+  var zi = zoneAt(dist);
+  if (zi !== zoneIdx){
+    zoneIdx = zi;
+    applyZone(zi);
+    showZone(ZONES[zi].name);
+  }
+
+  // world scroll
+  for (var i = 0; i < segments.length; i++){
+    var seg = segments[i];
+    seg.z += move;
+    seg.group.position.z = seg.z;
+    if (seg.z > SEG_LEN * 1.5){
+      // recycle to the FRONT of the world (min z = furthest ahead), not the back
+      var front = Infinity;
+      for (var j = 0; j < segments.length; j++) if (segments[j] !== seg) front = Math.min(front, segments[j].z);
+      var newZ = front - SEG_LEN;
+      // remove old
+      scene.remove(seg.group);
+      seg.group.traverse(function(o){ if (o.geometry) o.geometry.dispose(); });
+      segments.splice(i, 1); i--;
+      buildSegment(newZ);
+      continue;
+    }
+    // collisions: obstacles sit 7.8-18.2 m AHEAD of their segment origin (local z negative),
+    // so they reach the player plane when seg.z is in [+7.8, +18.2] — a segment-window
+    // prefilter cannot know that; test every obstacle's world z directly (cheap: <=18 checks).
+    for (var o = 0; o < seg.obstacles.length; o++){
+      var ob = seg.obstacles[o];
+      if (ob.hit) continue;
+      var obsZ = seg.z + ob.mesh.position.z;
+      if (Math.abs(obsZ - PLAYER_Z) > 1.1) continue;                 // not at the player plane yet
+      var obsX = ob.mesh.position.x;                                  // segment group x is always 0
+      if (Math.abs(obsX - player.position.x) > ob.halfW + 0.25) continue;  // not physically overlapping
+      // height alone decides clearance: requiring velY > 3 (still ascending) kills players who
+      // jump early — at peak t=0.38s they are descending at contact despite clearing the obstacle
+      if (ob.type === 'jump' && player.position.y > 0.55) { ob.hit = true; score += 15; }
+      else if (ob.type === 'slide' && sliding) { ob.hit = true; score += 15; }
+      else if (ob.type === 'slide' && player.position.y > 1.9) { ob.hit = true; }
+      else { gameOver(); return; }
+    }
+  }
+
+  // player lane lerp
+  var tx = LANES[targetLane];
+  player.position.x += (tx - player.position.x) * Math.min(1, dt * 12);
+  lane = targetLane;
+  player.rotation.z = (tx - player.position.x) * -0.12;
+  player.rotation.y = (tx - player.position.x) * -0.25;
+
+  // gravity / jump
+  if (!grounded){
+    velY += GRAV * dt;
+    player.position.y += velY * dt;
+    if (player.position.y <= 0){
+      player.position.y = 0; velY = 0; grounded = true;
+      if (sliding){ sliding = false; }
+    }
+  }
+
+  // slide
+  if (sliding){
+    slideT -= dt;
+    player.scale.y += (0.45 - player.scale.y) * Math.min(1, dt * 18);
+    if (slideT <= 0) sliding = false;
+  } else {
+    player.scale.y += (1 - player.scale.y) * Math.min(1, dt * 14);
+  }
+
+  // run animation
+  var t = clock.elapsedTime;
+  var cycle = t * (6 + speed * 0.35);
+  if (grounded && !sliding){
+    leftLeg.rotation.x = Math.sin(cycle) * 0.9;
+    rightLeg.rotation.x = -Math.sin(cycle) * 0.9;
+    leftArm.rotation.x = -Math.sin(cycle) * 0.7;
+    rightArm.rotation.x = Math.sin(cycle) * 0.7;
+    player.position.y = Math.abs(Math.sin(cycle)) * 0.06;
+  } else if (!grounded){
+    leftLeg.rotation.x = 0.5; rightLeg.rotation.x = -0.4;
+    leftArm.rotation.x = -1.2; rightArm.rotation.x = -1.2;
+  } else {
+    leftLeg.rotation.x = 1.2; rightLeg.rotation.x = 1.2;
+  }
+
+  // camera
+  camera.position.x += (player.position.x * 0.55 - camera.position.x) * Math.min(1, dt * 6);
+  camera.position.y = 4.6 + player.position.y * 0.25;
+  camera.lookAt(player.position.x * 0.4, 1.8 + player.position.y * 0.3, -8);
+
+  // sun follows so shadows stay relevant
+  sunLight.position.set(player.position.x - 14, 22, 6);
+  sunLight.target.position.set(0, 0, -12);
+
+  // torch flicker (crypt)
+  for (var f = 0; f < returnFlames.length; f++){
+    returnFlames[f].scale.setScalar(0.8 + Math.sin(t * 13 + f * 2.1) * 0.25);
+  }
+
+  // HUD
+  scoreEl.textContent = Math.floor(score);
+  distEl.textContent = Math.floor(dist) + ' m';
+}
+
+function animate(){
+  requestAnimationFrame(animate);
+  var dt = Math.min(clock.getDelta(), 0.05);
+  update(dt);
+  renderer.render(scene, camera);
+}
+
+init();
+})();
+</script>
+</body>
+</html>
